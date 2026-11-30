@@ -88,6 +88,27 @@ for d in ("hospital", "beers", "rayyan", "tax"):
         name, b, a, a - b, "我们" if a > b else ("基线" if b > a else "平")))
 L.append("")
 
+# ── 维度四：坏 cell 归因（我们 vs 基线，同口径）──
+attrib = json.loads((TMP / "correction_attrib_both.json").read_text(encoding="utf-8")) \
+    if (TMP / "correction_attrib_both.json").exists() else {}
+if attrib:
+    L.append("## 维度四：坏 cell 归因（修对 / 没动 / 改错 / 误改干净 cell）\n")
+    L.append("> 用注入器的逐 cell 差分档案（`host_private/cell_diff.jsonl`）join 各自的输出表，"
+             "**两个跑者同一口径**。`fp_det` = 本来干净、却被改坏的 cell 数。\n")
+    L.append("| 数据集 | 跑者 | 坏 cell | 修对 | 修对率 | 没动 | 改错 | 缺行 | **fp_det（误改干净 cell）** |")
+    L.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    for d in ("hospital", "beers", "rayyan", "tax"):
+        for who, lab in (("agent", "我们"), ("base", "基线")):
+            v = (attrib.get(d) or {}).get(who)
+            if not v:
+                continue
+            rate = v["clean"] / v["bad"] if v["bad"] else 0
+            L.append("| `%s` | %s | %s | %s | %.2f%% | %s | %s | %s | **%s** |" % (
+                d, lab, format(v["bad"], ","), format(v["clean"], ","), 100 * rate,
+                format(v["dirty"], ","), format(v["wrong"], ","), format(v["missing"], ","),
+                format(v["fp_det"], ",")))
+    L.append("")
+
 L.append("## 读表提醒\n")
 L.append("1. **基线跑在旧版数据集上，入包时做了两处「不改值」的变换**："
          "hospital / beers / rayyan 的基线输出是**整表**（1000 / 2410 / 1000 行，含当时的 train+val 30 行）"
@@ -109,7 +130,12 @@ L.append("5. **`gold/` 是「错误完全修复」的干净表**（已实测）�
          "`host_private/cell_diff.jsonl` 对着 gold 逐格核 —— hospital 455 / beers 4,282 / rayyan 891 / "
          "tax 121,108 个坏 cell，**每一格的 gold 值都等于 clean_value、都不等于 dirty_value**，0 个 key 未命中 "
          "（脚本：`reproduction/check_correction_gold_clean.py`）。gold 只含 **test 段**的行。\n")
-L.append("6. **我们的 agent 重打分与 harness 的 score_report 逐位一致**"
+L.append("6. ⭐ **两边的失效模式互补（维度四）**："
+         "**rayyan** 我们赢 —— 基线的 fp_det 330 vs 我们 13（列表列 `author_list` 上无差别规范化）；"
+         "**tax** 基线赢 —— 它的 fp_det 只有 **22**，我们 **17,872**（差 800 倍）："
+         "我们在 20 万行上把为 20 行归纳的规则套得太宽，改坏了大量本来干净的 cell。"
+         "⇒ **修对率两边都在 92~100%（能力不是问题），差别全在「敢不敢改」**。\n")
+L.append("7. **我们的 agent 重打分与 harness 的 score_report 逐位一致**"
          "（hospital 0.997031 / beers 1.000000 / rayyan 0.973187 / tax 0.973634）"
          "⇒ 打分链路可复现，且包内拷贝无损。\n")
 
