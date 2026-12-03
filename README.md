@@ -1,5 +1,9 @@
 # Gold-Guided Data Agent
 
+> 📄 **前端/新数据集接入请先读** → [`docs/前端系统交接说明.md`](docs/前端系统交接说明.md)
+> （换数据集要改什么、系统怎么跑、前端要做什么、历史踩过的坑）；
+> 数据集规格与历史记录在 [`reproduction/台账.md`](reproduction/台账.md)。
+
 当前系统基于 AgentScope `ReActAgent + Toolkit`，包含三个相互隔离的部分：
 
 1. `DataExplorer`：读取训练 raw/gold 示例，递归发现目标叶子字段并分析来源。
