@@ -51,7 +51,7 @@ for line in secs["三"]:
     if len(c) == 8 and not c[0].startswith("---") and "结果目录" not in c[0]:
         nat[c[0].strip("`")] = c[7].strip("*")
 
-TIERS = ["n18", "I48"]
+TIERS = ["K29", "ICU5000", "n18", "I48"]
 LEVELS = [("less 1.6%", "1.6pct", "deepprep-less"),
           ("more 4.7%", "4.7pct", "deepprep-more")]
 
@@ -73,7 +73,7 @@ def pick(tier, lvl, who, dp):
     return None
 
 
-LABEL = {"我们": "our", "DeepPrep": "DeepPrep", "基线": "cc"}
+LABEL = {"我们": "our", "DeepPrep": "DeepPrep"}
 ORDER = ["我们", "DeepPrep", "基线"]
 
 
@@ -100,7 +100,7 @@ def fmt_best(vals, i, fmt="%.4f"):
 
 
 L = []
-L.append("# ceshi1 简表 —— **n18 / I48**（每档：our · DeepPrep · cc × 1.6pct · 4.7pct）\n")
+L.append("# ceshi1 简表 —— **八个数据集**（每档：our · DeepPrep · 基线 × 1.6pct · 4.7pct）\n")
 L.append("> **三个错误级口径并排**，供挑选：**str**（纯字符串比对，log 的 clean_value 当判据）、"
          "**oldsw**（数值比对 + 不还原 key + 不排除 gold 外行）、"
          "**goldv29**（gold 的真实值当判据，**唯一可跨档比**的口径 —— str 会把「值对但写法不同」判成改错）。")
@@ -118,11 +118,14 @@ for tier in TIERS:
     L.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for lv_label, lvl, dp in LEVELS:
         rows = []
+        labs = []
         for who in ORDER:
             d = pick(tier, lvl, who, dp)
             if not d:
                 continue
+            lab = LABEL.get(who) or {"codex": "codex", "cc": "cc"}.get(comp[d]["runner"], who)
             e = err.get(d, {})
+            labs.append(lab)
             rows.append((who, d, comp[d]["composite"],
                          e.get("str", ("—", "—"))[0], e.get("str", ("—", "—"))[1],
                          e.get("oldsw", ("—", "—"))[0], e.get("oldsw", ("—", "—"))[1],
@@ -138,17 +141,17 @@ for tier in TIERS:
         for i, r in enumerate(rows):
             vals = [c[i][1] for c in cols]
             L.append("| %s (%s) | %s | %s | %s | %s | %s | %s | %s | %s |"
-                     % (LABEL[r[0]], lv_label, *vals))
+                     % (labs[i], lv_label, *vals))
         L.append("| | | | | | | | | |")
     while L and L[-1] == "| | | | | | | | | |":
         L.pop()
     L.append("")
 
 out = "\n".join(L) + "\n"
-(REPO / "ceshi1_简表_n18与I48.md").write_text(out, encoding="utf-8")
-print("写出仓库留档: reproduction/ceshi1_简表_n18与I48.md (%d 字符)" % len(out))
+(REPO / "ceshi1_简表_八数据集.md").write_text(out, encoding="utf-8")
+print("写出仓库留档: reproduction/ceshi1_简表_八数据集.md (%d 字符)" % len(out))
 try:
-    (DL / "00_简表_n18与I48.md").write_text(out, encoding="utf-8")
-    print("写出包内: %s/00_简表_n18与I48.md" % DL)
+    (DL / "00_简表_八数据集.md").write_text(out, encoding="utf-8")
+    print("写出包内: %s/00_简表_八数据集.md" % DL)
 except Exception as e:
     print("包内写入被拒（%s）—— 内容已在仓库留档" % e)
