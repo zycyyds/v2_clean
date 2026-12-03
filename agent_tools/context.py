@@ -31,6 +31,7 @@ class EngineerToolContext:
 
     engineer_phase_root: str | Path
     read_roots: Iterable[str | Path] = field(default_factory=tuple)
+    denied_read_roots: Iterable[str | Path] = field(default_factory=tuple)
     require_skill_plan: bool = False
     split_mode: str = "training"
     required_report_paths: dict[str, str] = field(default_factory=dict)
@@ -40,6 +41,7 @@ class EngineerToolContext:
     skill_usage_events_path: Path = field(init=False)
     task_execution_path: Path = field(init=False)
     fingerprints: dict[Path, tuple[int, int]] = field(default_factory=dict)
+    executable_skill_names: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         self.engineer_phase_root = Path(self.engineer_phase_root).expanduser().resolve()
@@ -50,6 +52,7 @@ class EngineerToolContext:
         self.skill_usage_plan_path = self.workspace_dir / "skill_usage_plan.json"
         self.skill_usage_events_path = self.workspace_dir / "skill_usage_events.jsonl"
         self.task_execution_path = self.workspace_dir / "extraction_task_execution.json"
+        self.denied_read_roots = _normalize_roots(self.denied_read_roots)
         self.read_roots = _normalize_roots(
             [*self.read_roots, self.engineer_phase_root],
         )
@@ -62,17 +65,20 @@ class EngineerToolContext:
         engineer_phase_root: str | Path,
         explorer_phase_root: str | Path | None = None,
         additional_read_roots: Iterable[str | Path] = (),
+        denied_read_roots: Iterable[str | Path] = (),
         require_skill_plan: bool = False,
         split_mode: str = "training",
         required_report_paths: dict[str, str] | None = None,
     ) -> "EngineerToolContext":
+        denied = _normalize_roots(denied_read_roots)
         roots: list[str | Path] = list(additional_read_roots)
         if explorer_phase_root:
             roots.append(explorer_phase_root)
-        roots.extend(_existing_absolute_paths(task_text))
+        roots.extend(_existing_absolute_paths(task_text, denied_roots=denied))
         return cls(
             engineer_phase_root=engineer_phase_root,
             read_roots=roots,
+            denied_read_roots=denied,
             require_skill_plan=require_skill_plan,
             split_mode=split_mode,
             required_report_paths=required_report_paths or {},
@@ -103,6 +109,81 @@ class EngineerToolContext:
                 "Standalone Python was not approved by the Skill usage plan.",
             )
 
+    def validate_python_rule_ids(self, content: str) -> None:
+        """Reject target field IDs that are absent from the canonical rule file."""
+        rules_value = self.required_report_paths.get("field_extraction_rules")
+        if not rules_value:
+            return
+        rules_path = Path(rules_value).expanduser().resolve()
+        if not rules_path.is_file():
+            return
+        try:
+            payload = json.loads(rules_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise EngineerToolPermissionError(
+                f"Cannot validate Python target_field_id values: {exc}",
+            ) from exc
+        known_ids = {
+            str(item.get("target_field_id"))
+            for item in payload.get("rules", [])
+            if isinstance(item, dict) and item.get("target_field_id")
+        }
+        referenced_ids = set(re.findall(r"\bfield_[0-9a-f]{16}\b", str(content)))
+        unknown_ids = sorted(referenced_ids - known_ids)
+        if unknown_ids:
+            raise EngineerToolPermissionError(
+                "Python references target_field_id values absent from canonical rules: "
+                + ", ".join(unknown_ids),
+            )
+
+    def validate_standalone_task(self, task_id: str, content: str) -> None:
+        """Allow standalone data production only for a declared capability gap."""
+        task_plan_value = self.required_report_paths.get("extraction_task_plan")
+        if not self.require_skill_plan or not task_plan_value:
+            return
+        task_plan = json.loads(
+            Path(task_plan_value).expanduser().resolve().read_text(encoding="utf-8"),
+        )
+        task = next(
+            (
+                item
+                for item in task_plan.get("tasks", [])
+                if isinstance(item, dict) and str(item.get("task_id") or "") == task_id
+            ),
+            None,
+        )
+        if task is None:
+            raise EngineerToolPermissionError(f"Unknown standalone extraction task: {task_id}")
+        plan = self.load_skill_plan()
+        standalone = next(
+            (
+                item
+                for item in plan.get("decisions", [])
+                if item.get("skill_name") == "standalone_python"
+                and item.get("decision") == "use"
+            ),
+            None,
+        )
+        gap_capabilities = {
+            value.strip()
+            for value in re.split(r"[,，]", str((standalone or {}).get("capability_gap") or ""))
+            if value.strip()
+        }
+        capability = str(task.get("capability_type") or "")
+        if standalone is None or capability not in gap_capabilities:
+            raise EngineerToolPermissionError(
+                f"Task {task_id} capability {capability} is covered by a planned domain Skill; "
+                "call that Skill instead of standalone Python.",
+            )
+        task_rule_ids = {str(value) for value in task.get("rule_ids") or []}
+        referenced_ids = set(re.findall(r"\bfield_[0-9a-f]{16}\b", str(content)))
+        unrelated = sorted(referenced_ids - task_rule_ids)
+        if unrelated:
+            raise EngineerToolPermissionError(
+                f"Standalone script for {task_id} references rule IDs from another task: "
+                + ", ".join(unrelated),
+            )
+
     def load_skill_plan(self) -> dict:
         if not self.skill_usage_plan_path.exists():
             return {}
@@ -129,6 +210,9 @@ class EngineerToolContext:
         with self.skill_usage_events_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, ensure_ascii=False) + "\n")
 
+    def register_executable_skills(self, names: Iterable[str]) -> None:
+        self.executable_skill_names.update(str(name) for name in names if str(name))
+
     def load_skill_calls(self) -> list[dict]:
         if not self.skill_usage_events_path.exists():
             return []
@@ -144,6 +228,10 @@ class EngineerToolContext:
 
     def resolve_read_path(self, value: str | Path) -> Path:
         path = self._resolve(value)
+        if any(_is_within(path, root) for root in self.denied_read_roots):
+            raise EngineerToolPermissionError(
+                f"Read path is outside authorized roots or within a denied read root: {path}",
+            )
         if not any(self._read_root_allows(path, root) for root in self.read_roots):
             raise EngineerToolPermissionError(
                 f"Read path is outside authorized roots: {path}",
@@ -188,40 +276,27 @@ class EngineerToolContext:
         return _is_within(path, root)
 
 
-class ExplorerToolContext(EngineerToolContext):
-    """Read-oriented atomic-tool context bound to one Explorer phase."""
-
-    @classmethod
-    def from_task(
-        cls,
-        *,
-        task_text: str,
-        explorer_phase_root: str | Path,
-        additional_read_roots: Iterable[str | Path] = (),
-    ) -> "ExplorerToolContext":
-        roots: list[str | Path] = list(additional_read_roots)
-        roots.extend(_existing_absolute_paths(task_text))
-        return cls(
-            engineer_phase_root=explorer_phase_root,
-            read_roots=roots,
-            require_skill_plan=False,
-        )
-
-    @property
-    def explorer_phase_root(self) -> Path:
-        return Path(self.engineer_phase_root)
-
 
 _ABSOLUTE_PATH_RE = re.compile(r"(?<![\w.-])(/[^\s，。；;：:'\"<>]+)")
 
 
-def _existing_absolute_paths(text: str) -> list[Path]:
+def _existing_absolute_paths(
+    text: str,
+    *,
+    denied_roots: Iterable[str | Path] = (),
+) -> list[Path]:
+    denied = _normalize_roots(denied_roots)
     paths: list[Path] = []
     for match in _ABSOLUTE_PATH_RE.finditer(str(text or "")):
         raw = match.group(1).rstrip(")]}>,.，。")
         path = Path(os.path.expanduser(raw))
         if path.exists():
             resolved = path.resolve()
+            if any(
+                _is_within(resolved, root) or _is_within(root, resolved)
+                for root in denied
+            ):
+                continue
             if resolved not in paths:
                 paths.append(resolved)
     return paths

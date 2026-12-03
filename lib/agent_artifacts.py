@@ -53,12 +53,6 @@ def _read_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
 
 
 def _phase_relpath(phase_name: str) -> Path:
-    if phase_name == "planner":
-        return Path("planner")
-    if phase_name == "explorer":
-        return Path("two_phase") / "explorer"
-    if phase_name == "engineer":
-        return Path("two_phase") / "engineer"
     return Path(_slugify(phase_name))
 
 

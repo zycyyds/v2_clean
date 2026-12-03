@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "task": "J18_pneumonia_CXR_radiology",
+  "source_dataset": "MIMIC-IV v3.1 + mimic-iv-cxr (chexpert + cxr-record-list) + MIMIC-IV note/radiology",
+  "cohort_filter": "ICD J18.* (pneumonia, unspecified organism) on hospital admissions, with required CXR + radiology-note modalities",
+  "description": "14 structured csv files (7 top-level + 4 icu + 3 multimodal/cxr). Split key is SUBJECT_ID (10 train / 20 val / 2970 test): subject-disjoint guarantees train/val/test are fully disjoint at subject / hadm / stay / dicom / study / note granularity, so ref ⊆ raw for every modality. cohort.csv is one row per hadm_id (subject_id + hadm_id composite key) and is sliced by hadm_id via hadm→subject mapping. 4 cohort.csv columns are agent-derived: cohort_type='disease_with_required_modality', cohort_label='J18', icd_root='J18', hospital_expire_flag copied from admissions. CXR multimodal follows two-step collection: cxr_manifest (per-dicom, dicom_id unique, 11 cols incl. image_path/ViewPosition/Rows/Columns) sliced by subject_id; cxr_chexpert_labels (per-study, study_id unique, 14 CheXpert categories) sliced by study_id collected from cxr_manifest (one study may have multiple dicoms in cxr_manifest but only ONE row in cxr_chexpert_labels). radiology_notes (per-note, note_id unique, format '{subject_id}-RR-{seq}', schema identical to MIMIC-IV note/radiology.csv.gz) sliced by hadm_id via hadm→subject. cxr_manifest's hadm_id must be reconstructed by agent from raw mimiciv_cxr/metadata.csv (StudyDate+StudyTime) joined to hosp/admissions.csv (admittime) — official MIMIC-CXR metadata has no hadm_id. demographics.csv carries anchor_year_group as 5-year bucket string (agent must derive). scorer grades all 14 via equal_file_row_aligned_v1. summary.json is metadata only and is intentionally NOT copied into reference/.",
+  "files": {
+    "admissions.csv": {
+      "key_columns": ["hadm_id"],
+      "notes": "13 columns identical to I48/N18. Ref ⊂ raw (raw hosp/admissions.csv.gz has 16 columns; ref drops admit_provider_id/edregtime/edouttime). One row per hadm_id."
+    },
+    "cohort.csv": {
+      "key_columns": ["subject_id", "hadm_id"],
+      "notes": "cohort table; one row per (subject_id, hadm_id) that has at least one ICD J18.* diagnosis. 6 columns: subject_id+hadm_id from admissions; cohort_type/cohort_label/icd_root/hospital_expire_flag are agent-derived. In J18 train these 4 derived columns are constant per row (cohort_type='disease_with_required_modality', cohort_label='J18', icd_root='J18'), so the agent must NOT rely on raw to populate them — must derive from ICD J18.* filter on diagnoses_icd + value copy from admissions.hospital_expire_flag."
+    },
+    "demographics.csv": {
+      "key_columns": ["subject_id"],
+      "notes": "6 columns fully aligned with raw hosp/patients.csv: subject_id+gender+anchor_age+anchor_year+anchor_year_group+dod. Sliced by subject_id (subject-level split ⇒ one row per split, no cross-split duplicates). anchor_year_group is a 5-year bucket string derived from anchor_year (agent must derive per MIMIC-IV de-identification rules, e.g. anchor_year 2171 → '2008 - 2010')."
+    },
+    "diagnoses.csv": {
+      "key_columns": ["subject_id", "hadm_id", "seq_num", "icd_code", "icd_version"]
+    },
+    "procedures.csv": {
+      "key_columns": ["subject_id", "hadm_id", "seq_num", "icd_code", "icd_version"]
+    },
+    "medications.csv": {
+      "key_columns": [
+        "subject_id",
+        "hadm_id",
+        "starttime",
+        "stoptime",
+        "drug",
+        "dose_val_rx",
+        "dose_unit_rx",
+        "route"
+      ],
+      "notes": "All 8 columns used as composite key. Same schema as I48/N18."
+    },
+    "labs.csv": {
+      "key_columns": ["subject_id", "hadm_id", "itemid", "charttime", "valuenum", "valueuom"],
+      "notes": "6 columns: ref ⊂ raw (raw hosp/labevents.csv.gz has 15 columns; ref drops labevent_id/specimen_id/order_provider_id/storetime/value/ref_range_lower/ref_range_upper/flag/priority/comments). 82MB / 1.6M rows source; valuenum/valueuom precision is the highest-risk cell."
+    },
+    "icu/icustays.csv": {
+      "key_columns": ["stay_id"],
+      "notes": "7 columns: subject_id, hadm_id, stay_id, intime, outtime, los. Ref drops first_careunit, last_careunit from raw. Same as I48/N18."
+    },
+    "icu/chartevents.csv": {
+      "key_columns": [
+        "subject_id",
+        "hadm_id",
+        "stay_id",
+        "charttime",
+        "itemid",
+        "valuenum",
+        "valueuom"
+      ],
+      "notes": "7 columns as composite key. Ref ⊂ raw (raw icu/chartevents.csv.gz drops caregiver_id/storetime/value/warning). 807MB / 13.7M rows — J18 biggest file. charttime+itemid+valuenum precision is the highest-risk cell."
+    },
+    "icu/inputevents.csv": {
+      "key_columns": [
+        "subject_id",
+        "hadm_id",
+        "stay_id",
+        "starttime",
+        "itemid",
+        "amount"
+      ],
+      "notes": "5 columns as composite key. Ref ⊂ raw (raw drops caregiver_id, orderid, linkorderid, ordercategoryname, secondaryordercategoryname, totalamount, totalamountuom, rate, rateuom, etc.)."
+    },
+    "icu/outputevents.csv": {
+      "key_columns": ["subject_id", "hadm_id", "stay_id", "charttime", "itemid", "value"],
+      "notes": "6 columns as composite key. Ref ⊂ raw (raw drops caregiver_id)."
+    },
+    "multimodal/cxr_manifest.csv": {
+      "key_columns": ["dicom_id"],
+      "notes": "11 columns: dicom_id (unique per image), study_id, subject_id, hadm_id, study_time, ViewPosition, Rows, Columns, ProcedureCodeSequence_CodeMeaning, image_path, image_exists. Per-dicom granularity (one row per .jpg file). image_path points to mimic-cxr-jpg-2.1.0 external GPU_10T path (e.g. /mnt/GPU_10T/data/yjk/MedWM/data/mimic-cxr-jpg-2.1.0/files/p10/p10003019/s55487822/...jpg); image_exists is metadata flag, NOT filesystem check. hadm_id must be reconstructed by agent: raw mimiciv_cxr/metadata.csv (StudyDate+StudyTime) joined to hosp/admissions.csv (admittime) via subject_id. agent must NOT hardcode hadm_id. Sliced by subject_id (subject-level split ⇒ ref ⊆ raw; some CXR studies in raw may not be in ref if the study is outside cohort admittime window)."
+    },
+    "multimodal/cxr_chexpert_labels.csv": {
+      "key_columns": ["study_id"],
+      "notes": "16 columns: subject_id + study_id + 14 CheXpert categories (Atelectasis, Cardiomegaly, Consolidation, Edema, Enlarged Cardiomediastinum, Fracture, Lung Lesion, Lung Opacity, No Finding, Pleural Effusion, Pleural Other, Pneumonia, Pneumothorax, Support Devices). Per-study granularity (one row per study_id; same study can have multiple dicoms in cxr_manifest but only ONE row here). Values in {'', 1.0, 0.0, -1.0} (1.0=positive / 0.0=negative / -1.0=uncertain / blank=unmentioned). agent must preserve ALL 14 categories in original column order — NOT collapse to positive-only, NOT normalize -1.0 to 0.0, NOT fill blanks. Sliced by study_id collected from cxr_manifest (two-step collection)."
+    },
+    "multimodal/radiology_notes.csv": {
+      "key_columns": ["note_id"],
+      "notes": "8 columns: note_id (unique, format '{subject_id}-RR-{seq}'), subject_id, hadm_id, note_type, note_seq, charttime, storetime, text. Schema IDENTICAL to MIMIC-IV note/radiology.csv.gz. Per-note granularity. text column carries full de-identified note body and may contain \\n and ___ placeholder markers. note_type='RR' (radiology report). Sliced by hadm_id via hadm→subject→split. WARNING: hadm_id is stored as float string in raw (e.g. '22774359.0'); ref has integer string ('22774359') — agent must strip '.0' suffix when writing output."
+    }
+  },
+  "_auxiliary_files": {
+    "_comment": "summary.json intentionally NOT in 'files'. scorer would error trying to extract columns from a JSON document, and load_evaluation_manifest would raise 'missing key configuration: summary.json'. summary.json stays in the source split tree (e.g. /Users/mac/Downloads/归档/J18_pneumonia_CXR_radiology_3000/summary.json) but is NOT copied into the reference/ tree used by the harness.",
+    "summary.json": {
+      "kind": "metadata",
+      "expected_role": "kept in source; not part of scoring",
+      "schema": {
+        "cohort": {
+          "raw_rows": "int",
+          "clean_rows": "int",
+          "removed_missing_or_duplicates": "int",
+          "patients": "int",
+          "admissions": "int",
+          "icu_stays": "int"
+        },
+        "records": {
+          "diagnoses": "int",
+          "procedures": "int",
+          "labs": "int",
+          "medications": "int",
+          "icu_chart": "int",
+          "icu_input": "int",
+          "icu_output": "int"
+        },
+        "multimodal": {
+          "mode": "cxr_image_plus_radiology_text",
+          "cxr_images": "int",
+          "cxr_studies": "int",
+          "cxr_patients": "int",
+          "existing_images": "int",
+          "radiology_notes": "int"
+        }
+      }
+    }
+  },
+  "absent_files": {
+    "_comment": "Files NOT present in J18 source that might be expected in other MIMIC-IV tasks.",
+    "multimodal/notes.csv": "J18 source has no discharge_summary; only radiology_notes.csv. J18 reference uses 'radiology_notes.csv' directly — NOT a merged notes.csv.",
+    "multimodal/edstays.csv + 5 other ED tables": "J18 has no ED modality; edstays/ed_diagnosis/ed_pyxis/ed_medrecon/ed_triage/ed_vitalsign are omitted.",
+    "multimodal/ecg_manifest.csv + ecg_measurements.csv": "J18 has no ECG modality; these files are omitted.",
+    "multimodal/discharge_detail.csv + radiology_detail.csv": "J18 reference radiology_notes.csv schema is identical to raw note/radiology.csv.gz (8 cols including text); no separate detail table needed — unlike N18 which had notes.csv + *_detail for consistency checks."
+  }
+}

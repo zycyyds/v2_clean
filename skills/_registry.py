@@ -1,20 +1,4 @@
-"""Skill auto-discovery and registration.
-
-Each skill lives under ``skills/<skill_name>/`` and exposes:
-
-- ``SKILL``: a dict with metadata (name, step, description, when_to_use,
-  inputs, outputs, prerequisites). Mirrors the SKILL.md frontmatter.
-- ``register(toolkit)``: registers the underlying tool function(s) on the
-  given Toolkit so the ReActAgent can call them. The function may simply
-  forward to a tool registered by the legacy ``step*_tools.py`` module.
-
-The registry walks ``v2/skills/`` once at startup, imports every
-``<dir>/skill.py`` and asks each module to register itself. The same
-module also contributes a one-line summary to a "skill manifest" that the
-PlannerReActAgent receives in its system prompt, so the agent knows what
-each skill is for without having to read full SKILL.md content unless it
-asks for it.
-"""
+"""Registry for the retained MIMIC reference-package pipeline Skills."""
 from __future__ import annotations
 
 import importlib.util
@@ -23,8 +7,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from agentscope.tool import Toolkit
-
-from . import _common  # noqa: F401  -- side effect: legacy paths on sys.path
 
 SKILLS_DIR = Path(__file__).resolve().parent
 

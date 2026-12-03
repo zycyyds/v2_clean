@@ -64,6 +64,7 @@ def persist_validated_variants(variant_root: str | Path, candidate_bundle: str |
     capabilities = bundle / "capabilities"
     capabilities.mkdir(parents=True, exist_ok=True)
     persisted: list[str] = []
+    bindings: list[dict[str, Any]] = []
     if not source_root.is_dir():
         return persisted
     for variant in sorted(path for path in source_root.iterdir() if path.is_dir()):
@@ -71,7 +72,7 @@ def persist_validated_variants(variant_root: str | Path, candidate_bundle: str |
         if metadata.get("status") != "validated":
             continue
         _verify_source_hashes(metadata)
-        _verify_execution_receipt(variant)
+        receipt = _verify_execution_receipt(variant)
         destination = capabilities / variant.name
         temporary = capabilities / f".{variant.name}.tmp"
         if temporary.exists():
@@ -81,6 +82,9 @@ def persist_validated_variants(variant_root: str | Path, candidate_bundle: str |
             shutil.rmtree(destination)
         temporary.rename(destination)
         persisted.append(variant.name)
+        bindings.append(_binding_for_variant(destination, metadata, receipt, bundle))
+    if bindings:
+        _merge_skill_bindings(bundle / "skill_bindings.json", bindings)
     return persisted
 
 
@@ -92,6 +96,8 @@ def restore_bundle_variants(bundle_dir: str | Path, variant_root: str | Path) ->
     if not capabilities.is_dir():
         return restored
     for capability in sorted(path for path in capabilities.iterdir() if path.is_dir()):
+        if not (capability / "variant.json").is_file():
+            continue
         metadata = _load_metadata(capability)
         if metadata.get("status") != "validated":
             continue
@@ -184,6 +190,79 @@ def _verify_execution_receipt(variant: Path) -> dict[str, Any]:
     if not isinstance(result, dict) or result.get("status") != "SUCCESS":
         raise ValueError(f"Variant {variant.name} execution receipt has no successful result")
     return receipt
+
+
+def _binding_for_variant(
+    variant: Path,
+    metadata: dict[str, Any],
+    receipt: dict[str, Any],
+    bundle: Path,
+) -> dict[str, Any]:
+    request = json.loads((variant / "request.json").read_text(encoding="utf-8"))
+    result = receipt.get("result") if isinstance(receipt.get("result"), dict) else {}
+    capability_path = variant.relative_to(bundle).as_posix() if bundle in variant.parents else str(variant)
+    artifacts = result.get("artifacts") if isinstance(result.get("artifacts"), list) else []
+    field_mappings = result.get("field_mappings") if isinstance(result.get("field_mappings"), list) else []
+    input_artifacts = request.get("input_artifacts") if isinstance(request.get("input_artifacts"), list) else []
+    return {
+        "binding_type": "skill_variant",
+        "variant_name": variant.name,
+        "base_skill": str(metadata.get("base_skill") or ""),
+        "mode": str(metadata.get("mode") or ""),
+        "status": str(metadata.get("status") or ""),
+        "capability_path": capability_path,
+        "created_round": metadata.get("created_round", 0),
+        "created_run_id": metadata.get("created_run_id", ""),
+        "change_spec": metadata.get("change_spec", ""),
+        "rule_ids": [str(value) for value in request.get("rule_ids") or []],
+        "task_ids": [str(value) for value in metadata.get("task_ids") or []],
+        "reference_artifacts": [
+            str(item.get("alias") or item.get("path") or "")
+            for item in input_artifacts
+            if isinstance(item, dict) and (item.get("alias") or item.get("path"))
+        ],
+        "input_contract": metadata.get("input_contract") or {},
+        "output_contract": metadata.get("output_contract") or {},
+        "artifacts": artifacts,
+        "field_mappings": field_mappings,
+        "metrics": result.get("metrics") if isinstance(result.get("metrics"), dict) else {},
+        "base_source_hashes": metadata.get("base_source_hashes") or {},
+        "execution_receipt": str((variant / EXECUTION_RECEIPT).resolve()),
+        "variant_sha256": receipt.get("variant_sha256", ""),
+        "request_sha256": receipt.get("request_sha256", ""),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _merge_skill_bindings(path: Path, new_bindings: list[dict[str, Any]]) -> None:
+    payload = {"schema_version": 1, "bindings": []}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload.update(loaded)
+                if not isinstance(payload.get("bindings"), list):
+                    payload["bindings"] = []
+        except Exception:
+            payload = {"schema_version": 1, "bindings": []}
+    existing = [
+        item for item in payload.get("bindings", [])
+        if isinstance(item, dict)
+    ]
+    by_variant = {
+        str(item.get("variant_name") or ""): item
+        for item in existing
+        if item.get("variant_name")
+    }
+    for binding in new_bindings:
+        by_variant[str(binding.get("variant_name") or "")] = binding
+    payload["bindings"] = [
+        by_variant[name]
+        for name in sorted(name for name in by_variant if name)
+    ]
+    payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _sha256(path: Path) -> str:

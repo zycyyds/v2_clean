@@ -1,21 +1,226 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
+from agentscope.credential import OpenAICredential
 from agentscope.formatter import OpenAIChatFormatter
-from agentscope.message import Msg, TextBlock
+from agentscope.message import Msg, TextBlock, ToolResultBlock, UserMsg
 from agentscope.model import OpenAIChatModel
 from agentscope.tool import ToolResponse
+from pydantic import PrivateAttr
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config_loader import get_agent_config  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+
+class ManagedOpenAIChatModel(OpenAIChatModel):
+    """OpenAI model with an HTTP client whose lifecycle is owned by this process.
+
+    AgentScope 2.0.4.post1 creates an ``openai.AsyncClient`` for every API
+    call but does not close it. Supplying and later closing one shared HTTPX
+    client prevents its transport cleanup from running after ``asyncio.run``
+    has already closed the event loop.
+    """
+
+    _managed_http_client: httpx.AsyncClient | None = PrivateAttr(default=None)
+
+    def __init__(self, **kwargs: Any) -> None:
+        client_kwargs = dict(kwargs.pop("client_kwargs", {}) or {})
+        if "http_client" in client_kwargs:
+            raise ValueError("ManagedOpenAIChatModel owns client_kwargs.http_client")
+        http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout=600.0, connect=5.0),
+            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            follow_redirects=True,
+        )
+        client_kwargs["http_client"] = http_client
+        super().__init__(client_kwargs=client_kwargs, **kwargs)
+        self._managed_http_client = http_client
+
+    async def aclose(self) -> None:
+        if self._managed_http_client is not None:
+            await self._managed_http_client.aclose()
+            self._managed_http_client = None
+
+
+class AllApiKeysRateLimitedError(RuntimeError):
+    """Every configured OpenAI-compatible credential returned a recoverable error.
+
+    Historically this only fired on HTTP 429. The runtime now also fails over
+    on 402 / 408 / 409 / 5xx / timeout / connection errors (see
+    ``_FAILOVER_STATUS_CODES``), and surfaces them via this same exception so
+    callers can keep treating "all keys down" as a single terminal condition.
+    """
+
+
+# Status codes we try to recover from by rotating to the next API key. The
+# common thread is that the failure is likely local to a credential or
+# upstream cluster (rate limit, quota exhausted, transient 5xx, gateway
+# hiccup, network blip) — not intrinsic to the request itself.
+_FAILOVER_STATUS_CODES = frozenset({
+    402,  # Payment Required / InsufficientQuota
+    408,  # Request Timeout
+    409,  # Conflict
+    429,  # Too Many Requests / RateLimit
+    500,  # Internal Server Error
+    502,  # Bad Gateway
+    503,  # Service Unavailable
+    504,  # Gateway Timeout
+})
+
+# Status codes we never try to fail over. These almost always mean the
+# request itself or the credential configuration is broken; silently burning
+# the next key's quota would hide the real problem instead of fixing it.
+_NEVER_FAILOVER_STATUS_CODES = frozenset({
+    400,  # Bad Request
+    401,  # Unauthorized
+    403,  # Forbidden / PermissionDenied
+    404,  # Not Found
+    422,  # Unprocessable Entity
+})
+
+# Exception class names (used when no ``status_code`` is attached) that we
+# treat as recoverable. Covers openai SDK + Anthropic SDK + generic transport
+# errors so we work across providers.
+_FAILOVER_EXCEPTION_NAMES = frozenset({
+    "RateLimitError",
+    "InternalServerError",
+    "APITimeoutError",
+    "APIConnectionError",
+    "Timeout",  # httpx / requests / asyncio
+    "InsufficientQuotaError",
+    "PaymentRequiredError",
+    "ServiceUnavailableError",
+    "ConflictError",
+    "ConnectionError",  # builtin
+})
+
+# Exception class names we never try to fail over.
+_NEVER_FAILOVER_EXCEPTION_NAMES = frozenset({
+    "AuthenticationError",
+    "BadRequestError",
+    "PermissionDeniedError",
+    "NotFoundError",
+    "UnprocessableEntityError",
+    "InvalidRequestError",
+})
+
+
+def _should_fail_over(exc: Exception) -> bool:
+    """Return True if rotating to the next credential could plausibly recover.
+
+    Decision is based on the exception's ``status_code`` (when available) and
+    its class name, in that order. Unknown 4xx responses default to ``False``
+    so a misconfigured credential can't silently burn quota on each retry.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        if status in _NEVER_FAILOVER_STATUS_CODES:
+            return False
+        if status in _FAILOVER_STATUS_CODES:
+            return True
+        if 400 <= status < 500:
+            return False
+        if status >= 500:
+            return True
+    cls_name = type(exc).__name__
+    if cls_name in _NEVER_FAILOVER_EXCEPTION_NAMES:
+        return False
+    if cls_name in _FAILOVER_EXCEPTION_NAMES:
+        return True
+    # No status_code and no recognized class name: assume transient (network
+    # blips, custom provider wrappers) — failover is cheap.
+    return True
+
+
+def _failure_summary(exc: Exception) -> str:
+    """Compact 'type/status' label suitable for logs and on_failover payloads."""
+    cls_name = type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    return f"{cls_name}/status={status}"
+
+
+class RotatingOpenAIChatModel(ManagedOpenAIChatModel):
+    """Retry one request with the next local credential after a recoverable error.
+
+    "Recoverable" is whatever ``_should_fail_over`` returns True for — see its
+    docstring. Non-recoverable errors (400/401/403/404/422) are re-raised
+    immediately so configuration mistakes surface instead of silently cycling
+    through credentials.
+    """
+
+    def __init__(self, *, api_keys: list[str], base_url: str, **kwargs: Any) -> None:
+        if not api_keys:
+            raise ValueError("RotatingOpenAIChatModel requires at least one API key")
+        self._api_keys = tuple(api_keys)
+        self._base_url = base_url
+        self._active_key_index = 0
+        self.on_failover = None
+        super().__init__(
+            credential=OpenAICredential(api_key=self._api_keys[0], base_url=base_url),
+            max_retries=0,
+            **kwargs,
+        )
+
+    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        last_error: Exception | None = None
+        last_summary: str = "unknown"
+        for offset in range(len(self._api_keys)):
+            key_index = (self._active_key_index + offset) % len(self._api_keys)
+            self.credential = OpenAICredential(
+                api_key=self._api_keys[key_index],
+                base_url=self._base_url,
+            )
+            try:
+                response = await super().__call__(*args, **kwargs)
+            except Exception as exc:
+                summary = _failure_summary(exc)
+                if not _should_fail_over(exc):
+                    logger.warning(
+                        "RotatingOpenAIChatModel: key_slot=%d non-recoverable error "
+                        "(no failover): %s message=%r",
+                        key_index + 1,
+                        summary,
+                        exc,
+                    )
+                    raise
+                last_error = exc
+                last_summary = summary
+                logger.warning(
+                    "RotatingOpenAIChatModel: key_slot=%d recoverable error, "
+                    "failover: %s message=%r",
+                    key_index + 1,
+                    summary,
+                    exc,
+                )
+                if self.on_failover is not None and offset + 1 < len(self._api_keys):
+                    next_slot = ((key_index + 1) % len(self._api_keys)) + 1
+                    self.on_failover(
+                        {
+                            "event": "api_key_failover",
+                            "from_slot": key_index + 1,
+                            "to_slot": next_slot,
+                            "reason": summary,
+                        },
+                    )
+                continue
+            self._active_key_index = key_index
+            return response
+        raise AllApiKeysRateLimitedError(
+            f"all {len(self._api_keys)} configured API keys failed "
+            f"(last error: {last_summary})",
+        ) from last_error
 
 
 def effective_agent_config(agent_key: str) -> dict[str, Any]:
@@ -42,7 +247,12 @@ def format_message_content(content: Any) -> str:
                 else:
                     parts.append(str(block))
             else:
-                parts.append(str(block))
+                if hasattr(block, "text"):
+                    parts.append(str(getattr(block, "text") or ""))
+                elif hasattr(block, "output"):
+                    parts.append(format_message_content(getattr(block, "output")))
+                else:
+                    parts.append(str(block))
         return "\n".join(part for part in parts if part).strip()
     return str(content or "").strip()
 
@@ -85,51 +295,152 @@ def resolve_model_name(agent_key: str, default: str) -> str:
 
 def has_model_credentials(agent_key: str) -> bool:
     cfg = effective_agent_config(agent_key)
-    return bool(os.environ.get("OPENAI_API_KEY") or cfg.get("api_key"))
+    return bool(os.environ.get("OPENAI_API_KEY") or _configured_api_keys(cfg))
 
 
-def create_openai_model_and_formatter(agent_key: str, default_model: str):
+def _configured_api_keys(cfg: dict[str, Any]) -> list[str]:
+    configured = cfg.get("api_keys")
+    values = configured if isinstance(configured, list) else []
+    if not values and cfg.get("api_key"):
+        values = [cfg["api_key"]]
+    keys: list[str] = []
+    for value in values:
+        key = str(value or "").strip()
+        if key and key not in keys and key != "YOUR_API_KEY_HERE":
+            keys.append(key)
+    return keys
+
+
+def _environment_api_keys() -> list[str]:
+    raw = os.environ.get("OPENAI_API_KEYS_JSON", "").strip()
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("OPENAI_API_KEYS_JSON must be valid JSON") from exc
+        if not isinstance(payload, list):
+            raise ValueError("OPENAI_API_KEYS_JSON must contain a JSON array")
+        keys = [str(item).strip() for item in payload if str(item).strip()]
+        if not keys:
+            raise ValueError("OPENAI_API_KEYS_JSON must contain at least one key")
+        return list(dict.fromkeys(keys))
+    single = os.environ.get("OPENAI_API_KEY", "").strip()
+    return [single] if single else []
+
+
+def build_worker_model_environment(agent_key: str, default_model: str) -> dict[str, str]:
+    """Serialize only model settings needed by a sandboxed Agent worker."""
     cfg = effective_agent_config(agent_key)
-    api_key = os.environ.get("OPENAI_API_KEY") or cfg.get("api_key") or None
+    keys = _environment_api_keys() or _configured_api_keys(cfg)
+    if not keys:
+        raise ValueError(f"no API key configured for {agent_key}")
+    environment = {
+        "OPENAI_API_KEYS_JSON": json.dumps(keys),
+        "OPENAI_API_BASE": str(
+            os.environ.get("OPENAI_API_BASE")
+            or cfg.get("base_url")
+            or cfg.get("api_base")
+            or "https://api.openai.com/v1"
+        ),
+        "MODEL_NAME": str(
+            os.environ.get("MODEL_NAME")
+            or cfg.get("model_name")
+            or cfg.get("model")
+            or default_model
+        ),
+        "V2_SKIP_LOCAL_MODEL_CONFIG": "1",
+    }
+    if "temperature" in cfg:
+        environment["AGENT_TEMPERATURE"] = str(cfg["temperature"])
+    if "seed" in cfg:
+        environment["AGENT_SEED"] = str(cfg["seed"])
+    return environment
+
+
+def create_openai_model_and_formatter(
+    agent_key: str,
+    default_model: str,
+    *,
+    stream: bool = False,
+    context_size_override: int | None = None,
+    parallel_tool_calls: bool = False,
+    model_name_override: str | None = None,
+):
+    cfg = effective_agent_config(agent_key)
+    api_keys = _environment_api_keys() or _configured_api_keys(cfg)
     base_url = (
         os.environ.get("OPENAI_API_BASE")
         or cfg.get("base_url")
         or cfg.get("api_base")
         or "https://api.openai.com/v1"
     )
-    generate_kwargs: dict[str, Any] = {}
-    if "temperature" in cfg:
-        generate_kwargs["temperature"] = cfg.get("temperature")
-    if "seed" in cfg:
-        generate_kwargs["seed"] = cfg.get("seed")
-    model = OpenAIChatModel(
-        model_name=resolve_model_name(agent_key, default_model),
-        api_key=api_key,
-        stream=False,
-        client_kwargs={"base_url": base_url},
-        generate_kwargs=generate_kwargs or None,
+    parameters: dict[str, Any] = {
+        "parallel_tool_calls": parallel_tool_calls,
+    }
+    if os.environ.get("AGENT_TEMPERATURE") is not None:
+        parameters["temperature"] = float(os.environ["AGENT_TEMPERATURE"])
+    elif "temperature" in cfg:
+        parameters["temperature"] = cfg.get("temperature")
+    model_name = model_name_override or resolve_model_name(agent_key, default_model)
+    context_size = context_size_override or _model_context_size(model_name)
+    if os.environ.get("AGENT_SEED") is not None:
+        extra_body = {"seed": int(os.environ["AGENT_SEED"])}
+    else:
+        extra_body = {"seed": cfg["seed"]} if "seed" in cfg else None
+    model = RotatingOpenAIChatModel(
+        api_keys=api_keys or [""],
+        base_url=base_url,
+        model=model_name,
+        parameters=OpenAIChatModel.Parameters(**parameters),
+        stream=stream,
+        context_size=context_size,
+        extra_body=extra_body,
+        formatter=OpenAIChatFormatter(),
     )
-    return model, OpenAIChatFormatter()
+    return model, model.formatter
+
+
+def _model_context_size(model_name: str) -> int:
+    for env_key in ("AGENT_CONTEXT_WINDOW_TOKENS", "MODEL_CONTEXT_TOKENS"):
+        raw = os.environ.get(env_key)
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                continue
+            if value > 0:
+                return value
+    normalized = str(model_name or "").lower()
+    if "minimax" in normalized or "m3" in normalized:
+        return 204_800
+    if "gpt-4.1" in normalized:
+        return 1_000_000
+    if "claude" in normalized:
+        return 200_000
+    return 128_000
 
 
 async def collect_tool_results(agent: Any) -> dict[str, list[dict[str, Any]]]:
     collected: dict[str, list[dict[str, Any]]] = {}
-    memory = getattr(agent, "memory", None)
-    if memory is None or not hasattr(memory, "get_memory"):
+    state = getattr(agent, "state", None)
+    if state is None:
         return collected
-
-    memory_msgs = await memory.get_memory()
-    for msg in memory_msgs:
+    for msg in getattr(state, "context", []) or []:
         content = getattr(msg, "content", None)
         if not isinstance(content, list):
             continue
         for block in content:
-            if not isinstance(block, dict) or block.get("type") != "tool_result":
+            if isinstance(block, ToolResultBlock):
+                tool_name = str(block.name or "").strip()
+                output = block.output
+            elif isinstance(block, dict) and block.get("type") == "tool_result":
+                tool_name = str(block.get("name") or "").strip()
+                output = block.get("output")
+            else:
                 continue
-            tool_name = str(block.get("name") or "").strip()
             if not tool_name:
                 continue
-            output_text = format_message_content(block.get("output"))
+            output_text = format_message_content(output)
             parsed = parse_agent_text_json(output_text)
             if parsed is not None:
                 collected.setdefault(tool_name, []).append(parsed)
@@ -144,4 +455,4 @@ def make_user_msg(name: str, content: str, metadata: dict[str, Any] | None = Non
     # when user-role messages carry different `name` values across turns.
     # Keep the protocol-level name stable and preserve the logical sender in
     # metadata for debugging.
-    return Msg(name="user", content=content, role="user", metadata=msg_metadata or None)
+    return UserMsg(name="user", content=content, metadata=msg_metadata or None)
